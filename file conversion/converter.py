@@ -71,6 +71,7 @@ def convert_document(src, folder, ext):
             doc.SaveAs2(str(out), FileFormat=16)
         else:
             doc.SaveAs2(str(out), FileFormat=2, Encoding=65001)
+        return out
     finally:
         if doc is not None:
             doc.Close(False)
@@ -90,7 +91,13 @@ def convert_image(src, folder, ext):
             back = Image.new("RGB", image.size, "white")
             back.paste(image, mask=image.getchannel("A"))
             image = back
-        image.save(free_name(folder, src.stem, ext))
+        out = free_name(folder, src.stem, ext)
+        if ext == "pdf":
+            # длинная сторона страницы равна длинной стороне A4
+            image.save(out, resolution=max(image.size) / 11.69)
+        else:
+            image.save(out)
+        return out
 
 
 def cell_value(text):
@@ -101,6 +108,27 @@ def cell_value(text):
         if not (len(digits) > 1 and digits[0] == "0" and digits[1] != "."):
             return float(plain) if "." in plain else int(plain)
     return text
+
+
+def merge_to_pdf(files, out, progress):
+    import tempfile
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    with tempfile.TemporaryDirectory() as name:
+        temp = Path(name)
+        for number, path in enumerate(files, 1):
+            progress(f"{number} из {len(files)}. {path.name}")
+            kind = path.suffix.lower()
+            if kind == ".pdf":
+                part = path
+            elif kind in IMAGES:
+                part = convert_image(path, temp, "pdf")
+            else:
+                part = convert_document(path, temp, "pdf")
+            writer.append(str(part))
+        with open(out, "wb") as file:
+            writer.write(file)
 
 
 def convert_table(src, folder, ext):
@@ -168,16 +196,18 @@ class App:
         self.busy = False
         self.messages = queue.Queue()
         root.title("Конвертер файлов")
-        root.geometry("640x420")
-        root.minsize(560, 360)
+        root.geometry("720x460")
+        root.minsize(700, 380)
 
         top = ttk.Frame(root, padding=10)
         top.pack(fill="x")
         ttk.Button(top, text="Добавить файлы", command=self.add).pack(side="left")
         ttk.Button(top, text="Убрать выбранные", command=self.remove).pack(side="left", padx=6)
         ttk.Button(top, text="Очистить", command=self.clear).pack(side="left")
+        ttk.Button(top, text="Вверх", command=lambda: self.move(-1)).pack(side="left", padx=(16, 0))
+        ttk.Button(top, text="Вниз", command=lambda: self.move(1)).pack(side="left", padx=6)
 
-        self.listbox = tk.Listbox(root, selectmode="extended")
+        self.listbox = tk.Listbox(root, selectmode="extended", exportselection=False)
         self.listbox.pack(fill="both", expand=True, padx=10)
 
         middle = ttk.Frame(root, padding=10)
@@ -185,7 +215,12 @@ class App:
         ttk.Label(middle, text="Преобразовать в").pack(side="left")
         self.format = ttk.Combobox(middle, state="readonly", width=8)
         self.format.pack(side="left", padx=6)
+        self.format.bind("<<ComboboxSelected>>", lambda event: self.update_merge())
         ttk.Button(middle, text="Папка для результата", command=self.choose).pack(side="left")
+        self.merge = tk.BooleanVar(value=False)
+        self.check = ttk.Checkbutton(middle, text="Объединить в один PDF",
+                                     variable=self.merge, state="disabled")
+        self.check.pack(side="left", padx=10)
         self.button = ttk.Button(middle, text="Конвертировать", command=self.start)
         self.button.pack(side="right")
 
@@ -230,6 +265,30 @@ class App:
             self.status.set("У этих файлов нет общего формата. Добавьте файлы одного типа.")
         else:
             self.status.set(f"Файлов в списке {len(self.files)}")
+        self.update_merge()
+
+    def update_merge(self):
+        possible = (self.format.get() == "pdf" and len(self.files) > 1
+                    and all(p.suffix.lower() in DOCS | IMAGES for p in self.files))
+        self.check.config(state="normal" if possible else "disabled")
+        if not possible:
+            self.merge.set(False)
+
+    def move(self, step):
+        if self.busy:
+            return
+        selected = list(self.listbox.curselection())
+        if not selected:
+            return
+        if (step < 0 and selected[0] == 0) or (step > 0 and selected[-1] == len(self.files) - 1):
+            return
+        for i in (selected if step < 0 else selected[::-1]):
+            self.files[i], self.files[i + step] = self.files[i + step], self.files[i]
+        self.listbox.delete(0, "end")
+        for path in self.files:
+            self.listbox.insert("end", str(path))
+        for i in selected:
+            self.listbox.selection_set(i + step)
 
     def choose(self):
         name = filedialog.askdirectory()
@@ -244,13 +303,31 @@ class App:
         if not self.files or not ext:
             messagebox.showinfo("Конвертер", "Добавьте файлы и выберите формат.")
             return
+        merge_to = None
+        if self.merge.get():
+            first = self.folder or self.files[0].parent
+            merge_to = filedialog.asksaveasfilename(
+                title="Куда сохранить общий PDF", defaultextension=".pdf",
+                filetypes=[("PDF", "*.pdf")], initialdir=str(first),
+                initialfile="Объединённый.pdf")
+            if not merge_to:
+                return
         self.busy = True
         self.button.config(state="disabled")
-        args = (list(self.files), self.folder, ext)
+        args = (list(self.files), self.folder, ext, merge_to)
         threading.Thread(target=self.work, args=args, daemon=True).start()
         self.root.after(100, self.poll)
 
-    def work(self, files, folder, ext):
+    def work(self, files, folder, ext, merge_to):
+        if merge_to:
+            try:
+                merge_to_pdf(files, Path(merge_to),
+                             lambda text: self.messages.put(("status", text)))
+                result = (len(files), [], f"Готово. Файл сохранён: {merge_to}")
+            except Exception as error:
+                result = (0, [str(error)], "Не получилось объединить файлы")
+            self.messages.put(("done", result))
+            return
         errors = []
         for number, path in enumerate(files, 1):
             self.messages.put(("status", f"{number} из {len(files)}. {path.name}"))
@@ -258,7 +335,7 @@ class App:
                 convert(path, folder or path.parent, ext)
             except Exception as error:
                 errors.append(f"{path.name}. {error}")
-        self.messages.put(("done", (len(files) - len(errors), errors)))
+        self.messages.put(("done", (len(files) - len(errors), errors, None)))
 
     def poll(self):
         while not self.messages.empty():
@@ -266,10 +343,10 @@ class App:
             if kind == "status":
                 self.status.set(data)
                 continue
-            good, errors = data
+            good, errors, text = data
             self.busy = False
             self.button.config(state="normal")
-            self.status.set(f"Готово. Преобразовано файлов {good}")
+            self.status.set(text or f"Готово. Преобразовано файлов {good}")
             if errors:
                 messagebox.showerror("Не получилось", "\n\n".join(errors[:5]))
         if self.busy:
