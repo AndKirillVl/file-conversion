@@ -7,6 +7,12 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    DND = True
+except ImportError:
+    DND = False
+
 DOCS = {".docx", ".doc", ".rtf", ".txt", ".pdf"}
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 TABLES = {".xlsx", ".csv"}
@@ -209,6 +215,10 @@ class App:
 
         self.listbox = tk.Listbox(root, selectmode="extended", exportselection=False)
         self.listbox.pack(fill="both", expand=True, padx=10)
+        if DND:
+            for widget in (root, self.listbox):
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self.drop)
 
         middle = ttk.Frame(root, padding=10)
         middle.pack(fill="x")
@@ -224,7 +234,7 @@ class App:
         self.button = ttk.Button(middle, text="Конвертировать", command=self.start)
         self.button.pack(side="right")
 
-        self.status = tk.StringVar(value="Результат сохранится рядом с исходным файлом")
+        self.status = tk.StringVar(value="Перетащите файлы в окно или нажмите «Добавить файлы»")
         ttk.Label(root, textvariable=self.status, padding=10, wraplength=600).pack(fill="x")
 
     def add(self):
@@ -232,12 +242,26 @@ class App:
             return
         known = DOCS | IMAGES | TABLES | AUDIO | VIDEO
         mask = " ".join("*" + e for e in sorted(known))
-        for name in filedialog.askopenfilenames(filetypes=[("Поддерживаемые", mask)]):
+        self.add_paths(filedialog.askopenfilenames(filetypes=[("Поддерживаемые", mask)]))
+
+    def drop(self, event):
+        self.add_paths(self.root.tk.splitlist(event.data))
+
+    def add_paths(self, names):
+        if self.busy:
+            return
+        known = DOCS | IMAGES | TABLES | AUDIO | VIDEO
+        skipped = 0
+        for name in names:
             path = Path(name).resolve()
-            if path.suffix.lower() in known and path not in self.files:
+            if not path.is_file() or path.suffix.lower() not in known:
+                skipped += 1
+            elif path not in self.files:
                 self.files.append(path)
                 self.listbox.insert("end", str(path))
         self.update_formats()
+        if skipped:
+            self.status.set(self.status.get() + f". Пропущено файлов неподходящего типа {skipped}")
 
     def remove(self):
         if self.busy:
@@ -354,6 +378,6 @@ class App:
 
 
 if __name__ == "__main__":
-    window = tk.Tk()
+    window = TkinterDnD.Tk() if DND else tk.Tk()
     App(window)
     window.mainloop()

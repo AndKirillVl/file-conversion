@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-py -m pip install pywin32 pillow openpyxl pypdf imageio-ffmpeg
+py -m pip install pywin32 pillow openpyxl pypdf tkinterdnd2 imageio-ffmpeg
 if errorlevel 1 goto fail
 py converter.py
 if errorlevel 1 goto fail
