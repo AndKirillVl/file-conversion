@@ -1,8 +1,10 @@
 import csv
 import os
 import queue
+import re
 import subprocess
 import threading
+from datetime import datetime
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -35,6 +37,33 @@ def targets(ext):
     else:
         result = []
     return [t for t in result if "." + t != ext]
+
+
+def natural_key(path):
+    """Ключ для сортировки по имени, где фото 2 идёт раньше фото 10."""
+    parts = re.split(r"(\d+)", path.name)
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
+def date_key(path):
+    """Время съёмки из EXIF для фотографий, иначе дата изменения файла."""
+    stamp = None
+    if path.suffix.lower() in IMAGES:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as image:
+                taken = image.getexif().get_ifd(0x8769).get(0x9003)
+            if taken:
+                stamp = datetime.strptime(str(taken).strip(), "%Y:%m:%d %H:%M:%S").timestamp()
+        except Exception:
+            stamp = None
+    if stamp is None:
+        try:
+            stamp = path.stat().st_mtime
+        except OSError:
+            stamp = 0.0
+    return (stamp, natural_key(path))
 
 
 def free_name(folder, stem, ext):
@@ -220,6 +249,15 @@ class App:
                 widget.drop_target_register(DND_FILES)
                 widget.dnd_bind("<<Drop>>", self.drop)
 
+        order_row = ttk.Frame(root, padding=(10, 8, 10, 0))
+        order_row.pack(fill="x")
+        ttk.Label(order_row, text="Порядок файлов").pack(side="left")
+        self.order = ttk.Combobox(order_row, state="readonly", width=12,
+                                  values=["по имени", "по дате", "вручную"])
+        self.order.set("по имени")
+        self.order.pack(side="left", padx=6)
+        self.order.bind("<<ComboboxSelected>>", lambda event: self.sort_files())
+
         middle = ttk.Frame(root, padding=10)
         middle.pack(fill="x")
         ttk.Label(middle, text="Преобразовать в").pack(side="left")
@@ -258,7 +296,7 @@ class App:
                 skipped += 1
             elif path not in self.files:
                 self.files.append(path)
-                self.listbox.insert("end", str(path))
+        self.sort_files()
         self.update_formats()
         if skipped:
             self.status.set(self.status.get() + f". Пропущено файлов неподходящего типа {skipped}")
@@ -291,6 +329,19 @@ class App:
             self.status.set(f"Файлов в списке {len(self.files)}")
         self.update_merge()
 
+    def refresh(self):
+        self.listbox.delete(0, "end")
+        for path in self.files:
+            self.listbox.insert("end", str(path))
+
+    def sort_files(self):
+        mode = self.order.get()
+        if mode == "по имени":
+            self.files.sort(key=natural_key)
+        elif mode == "по дате":
+            self.files.sort(key=date_key)
+        self.refresh()
+
     def update_merge(self):
         possible = (self.format.get() == "pdf" and len(self.files) > 1
                     and all(p.suffix.lower() in DOCS | IMAGES for p in self.files))
@@ -306,11 +357,10 @@ class App:
             return
         if (step < 0 and selected[0] == 0) or (step > 0 and selected[-1] == len(self.files) - 1):
             return
+        self.order.set("вручную")
         for i in (selected if step < 0 else selected[::-1]):
             self.files[i], self.files[i + step] = self.files[i + step], self.files[i]
-        self.listbox.delete(0, "end")
-        for path in self.files:
-            self.listbox.insert("end", str(path))
+        self.refresh()
         for i in selected:
             self.listbox.selection_set(i + step)
 
